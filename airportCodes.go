@@ -3,13 +3,20 @@ package excelutils
 import (
 	"encoding/csv"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/xuri/excelize/v2"
 )
+
+// airportMu serialises changes to Airport_Codes.xlsx and the gob cache.
+var airportMu sync.Mutex
 
 type CityState struct {
 	City  string
@@ -38,22 +45,164 @@ func CreateAirportMap() error {
 // RebuildAirportMap reads Airport_Codes.xlsx, writes the gob cache and
 // returns the number of codes loaded.
 func RebuildAirportMap() (int, error) {
+	airportMu.Lock()
+	defer airportMu.Unlock()
+	return rebuildAirportMap()
+}
+
+// rebuildAirportMap does the work of RebuildAirportMap; the caller holds
+// airportMu. The cache is written to a temporary file and renamed into
+// place, so a reader never sees half of it.
+func rebuildAirportMap() (int, error) {
 	m, err := readAirportCodes()
 	if err != nil {
 		return 0, err
 	}
 
-	f, err := os.Create(assetPath(airportMapFile))
+	path := assetPath(airportMapFile)
+	tmp, err := os.CreateTemp(filepath.Dir(path), airportMapFile+".*.tmp")
 	if err != nil {
 		return 0, fmt.Errorf("creating airport map cache: %w", err)
 	}
-	defer f.Close()
-
-	if err := gob.NewEncoder(f).Encode(m); err != nil {
+	defer os.Remove(tmp.Name()) // no-op after the rename
+	if err := gob.NewEncoder(tmp).Encode(m); err != nil {
+		tmp.Close()
 		return 0, fmt.Errorf("encoding airport map: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return 0, fmt.Errorf("writing airport map cache: %w", err)
+	}
+	if err := os.Chmod(tmp.Name(), fileMode(path)); err != nil {
+		return 0, err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return 0, fmt.Errorf("replacing airport map cache: %w", err)
 	}
 	log.Printf("airport code map rebuilt with %d codes", len(m))
 	return len(m), nil
+}
+
+// AirportCode is one airport code's place, as kept in Airport_Codes.xlsx.
+type AirportCode struct {
+	Code  string
+	City  string
+	State string
+}
+
+// SaveAirportCodes writes codes into Airport_Codes.xlsx (column B code, C
+// city, D state) and rebuilds the cached map. A code already in the
+// workbook has its city and state replaced; a new one is added below the
+// last code. The workbook is first copied to backups/ in the assets folder,
+// and is replaced in one step, so a failed save leaves it as it was.
+func SaveAirportCodes(codes []AirportCode) (added, updated int, err error) {
+	for _, c := range codes {
+		if strings.TrimSpace(c.Code) == "" || strings.TrimSpace(c.City) == "" || strings.TrimSpace(c.State) == "" {
+			return 0, 0, fmt.Errorf("airport code %q needs a code, a city and a state", c.Code)
+		}
+	}
+	if len(codes) == 0 {
+		return 0, 0, nil
+	}
+
+	airportMu.Lock()
+	defer airportMu.Unlock()
+
+	path := assetPath(airportCodesFile)
+	f, err := excelize.OpenFile(path)
+	if err != nil {
+		return 0, 0, fmt.Errorf("opening %s: %w", path, err)
+	}
+	defer f.Close()
+	sheet := f.GetSheetName(0)
+	rows, err := f.GetRows(sheet)
+	if err != nil {
+		return 0, 0, fmt.Errorf("reading airport codes: %w", err)
+	}
+
+	rowOf := map[string]int{} // code -> 1-based row; the last one wins, as in readAirportCodes
+	last := 0                 // the last row with a code
+	for i, row := range rows {
+		if code := strings.TrimSpace(cell(row, 1)); code != "" {
+			rowOf[code] = i + 1
+			last = i + 1
+		}
+	}
+	style := 0
+	if last > 0 {
+		style, _ = f.GetCellStyle(sheet, fmt.Sprintf("B%d", last))
+	}
+
+	for _, c := range codes {
+		code := strings.TrimSpace(c.Code)
+		r, ok := rowOf[code]
+		if ok {
+			updated++
+		} else {
+			last++
+			r = last
+			rowOf[code] = r
+			added++
+		}
+		values := []any{code, strings.TrimSpace(c.City), strings.TrimSpace(c.State)}
+		if err := f.SetSheetRow(sheet, fmt.Sprintf("B%d", r), &values); err != nil {
+			return 0, 0, fmt.Errorf("writing %s: %w", code, err)
+		}
+		if !ok && style != 0 {
+			if err := f.SetCellStyle(sheet, fmt.Sprintf("B%d", r), fmt.Sprintf("D%d", r), style); err != nil {
+				return 0, 0, err
+			}
+		}
+	}
+
+	if err := backupFile(path); err != nil {
+		return 0, 0, fmt.Errorf("backing up %s: %w", airportCodesFile, err)
+	}
+	tmp := path + ".tmp.xlsx"
+	if err := f.SaveAs(tmp); err != nil {
+		os.Remove(tmp)
+		return 0, 0, fmt.Errorf("saving %s: %w", airportCodesFile, err)
+	}
+	if err := os.Chmod(tmp, fileMode(path)); err != nil {
+		os.Remove(tmp)
+		return 0, 0, err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return 0, 0, fmt.Errorf("replacing %s: %w", airportCodesFile, err)
+	}
+	if _, err := rebuildAirportMap(); err != nil {
+		return added, updated, fmt.Errorf("saved the codes, but rebuilding the cached map failed: %w", err)
+	}
+	log.Printf("airport codes: %d added, %d updated in %s", added, updated, airportCodesFile)
+	return added, updated, nil
+}
+
+// fileMode is path's permissions, so a replacement keeps them (0644 when
+// it doesn't exist yet).
+func fileMode(path string) os.FileMode {
+	if info, err := os.Stat(path); err == nil {
+		return info.Mode().Perm()
+	}
+	return 0o644
+}
+
+// backupFile copies path into backups/ next to it, named with the time.
+func backupFile(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(filepath.Dir(path), "backups")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	ext := filepath.Ext(path)
+	name := strings.TrimSuffix(filepath.Base(path), ext) + "_" + time.Now().Format("2006-01-02_150405.000") + ext
+	dst := filepath.Join(dir, name)
+	if _, err := os.Stat(dst); err == nil {
+		return errors.New("a backup with the same name already exists")
+	}
+	return os.WriteFile(dst, data, 0o644)
 }
 
 // LoadAirportMap returns the airport code map, rebuilding the cache when it

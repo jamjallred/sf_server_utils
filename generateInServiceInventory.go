@@ -106,6 +106,27 @@ func GenerateInService(src *excelize.File) (*InServiceResult, error) {
 	return res, nil
 }
 
+// BuildNationwide builds a nationwide sheet from finished rows (State, City,
+// Yr, Make, Model, Trim, Drive, VIN, Color, Miles, Price, MSRP), sorted and
+// styled exactly as GenerateInService does. Nothing is written to disk, and
+// rows is sorted in place. The caller must Close the file.
+func BuildNationwide(rows [][]string) (*excelize.File, error) {
+	for i, r := range rows {
+		if len(r) != 12 {
+			return nil, fmt.Errorf("row %d has %d columns, want 12", i+1, len(r))
+		}
+	}
+	dst, err := excelize.OpenFile(assetPath("nationwide_template.xlsx"))
+	if err != nil {
+		return nil, fmt.Errorf("opening nationwide template: %w", err)
+	}
+	if err := writeInServiceSheet(dst, rows); err != nil {
+		dst.Close()
+		return nil, err
+	}
+	return dst, nil
+}
+
 func writeInServiceSheet(dst *excelize.File, rows [][]string) error {
 	sheet := dst.GetSheetName(0)
 	if err := dst.SetCellValue(sheet, "G1", "Drive"); err != nil { // template says "Body Type"
